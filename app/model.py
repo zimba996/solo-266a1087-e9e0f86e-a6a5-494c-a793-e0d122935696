@@ -45,6 +45,41 @@ class TrainResult:
     layer_sizes: list[int]
 
 
+def _validate_and_prepare(
+    batches: list[dict],
+    hidden_sizes: list[int],
+    num_classes: Optional[int],
+) -> tuple[int, int, list[dict]]:
+    """两种模式共用的入参校验与批次数组化。
+
+    返回 (input_dim, num_classes, engine_batches)。
+    """
+    if len(hidden_sizes) != NUM_HIDDEN_LAYERS:
+        raise ValueError(f"hidden_sizes 长度必须为 {NUM_HIDDEN_LAYERS}")
+    if not batches:
+        raise ValueError("batches 不能为空")
+
+    engine_batches = []
+    first_x = np.asarray(batches[0]["x"], dtype=np.float64)
+    if first_x.ndim != 2:
+        raise ValueError("每个批次的 x 必须是二维数组")
+    input_dim = first_x.shape[1]
+    if num_classes is None:
+        num_classes = int(max(int(np.asarray(b["y"]).max()) for b in batches)) + 1
+
+    for batch in batches:
+        X = np.asarray(batch["x"], dtype=np.float64)
+        y = np.asarray(batch["y"], dtype=np.int64)
+        if X.ndim != 2 or X.shape[1] != input_dim:
+            raise ValueError("批次 x 维度不一致或不是二维数组")
+        if y.ndim != 1 or y.shape[0] != X.shape[0]:
+            raise ValueError("批次 y 必须与 x 行数相同的一维标签数组")
+        if y.min() < 0 or y.max() >= num_classes:
+            raise ValueError(f"标签必须落在 [0, {num_classes - 1}]")
+        engine_batches.append({"x": X, "y": y})
+    return input_dim, int(num_classes), engine_batches
+
+
 def _init_params(layer_sizes: list[int], rng: np.random.Generator):
     """He 正态初始化权重，偏置置零。"""
     params = []
@@ -72,6 +107,138 @@ def _draw_mask(rng: np.random.Generator, shape: tuple[int, int], keep_prob: floa
     return rng.binomial(n=1, p=keep_prob, size=shape).astype(np.float64) / keep_prob
 
 
+class FullTrainer:
+    """full 模式的逐批训练器，可在每个批次边界确认结果后再继续。
+
+    供后台试跑使用：每调用一次 :meth:`compute_next` 完成一批的前向/反传
+    （尚未更新权重），:meth:`apply` 提交 SGD 更新并把该批标记为完整结果；
+    两步拆开后，调用方可以在「权重尚未被该批改变」的时点做快照与收尾判断。
+
+    随机序列、数值结果与一次性跑完的 :func:`train`（``mode="full"``）完全一致：
+    同一个 ``Generator`` 负责初始化与每批掩码，掩码按层顺序一次性抽取。
+    """
+
+    def __init__(
+        self,
+        batches: list[dict],
+        seed: int,
+        hidden_sizes: list[int],
+        num_classes: Optional[int],
+        keep_prob: float,
+        learning_rate: float,
+    ):
+        if not 0.0 < keep_prob <= 1.0:
+            raise ValueError("keep_prob 必须位于 (0, 1]")
+        if len(hidden_sizes) != NUM_HIDDEN_LAYERS:
+            raise ValueError(f"hidden_sizes 长度必须为 {NUM_HIDDEN_LAYERS}")
+        if not batches:
+            raise ValueError("batches 不能为空")
+
+        # 受理时只做轻量校验：首批结构与全局类别数；其余批次延迟到 compute_next
+        # 逐批校验，使「后续批次失败」能在运行中发生并保留此前已确认的结果。
+        first_x = np.asarray(batches[0]["x"], dtype=np.float64)
+        if first_x.ndim != 2:
+            raise ValueError("每个批次的 x 必须是二维数组")
+        input_dim = first_x.shape[1]
+        if num_classes is None:
+            num_classes = int(max(int(np.asarray(b["y"]).max()) for b in batches)) + 1
+
+        self._raw_batches = list(batches)
+        self.num_classes = int(num_classes)
+        self.input_dim = input_dim
+        self.layer_sizes = [input_dim, *hidden_sizes, self.num_classes]
+        self.keep_prob = keep_prob
+        self.learning_rate = learning_rate
+        self.rng = np.random.default_rng(seed)
+        self.params = _init_params(self.layer_sizes, self.rng)
+        self.tracker = MemoryTracker()
+        self.losses: list[float] = []
+        self._next_index = 0
+        # 首批在受理时立即校验，明显的非法请求仍以 400 拒绝
+        self._validate_batch(self._raw_batches[0])
+        # 当前批 compute 完成、apply 之前的暂存
+        self._pending_loss: Optional[float] = None
+        self._pending_grads: Optional[list[dict]] = None
+
+    def _validate_batch(self, batch: dict) -> tuple[np.ndarray, np.ndarray]:
+        X = np.asarray(batch["x"], dtype=np.float64)
+        y = np.asarray(batch["y"], dtype=np.int64)
+        if X.ndim != 2 or X.shape[1] != self.input_dim:
+            raise ValueError("批次 x 维度不一致或不是二维数组")
+        if y.ndim != 1 or y.shape[0] != X.shape[0]:
+            raise ValueError("批次 y 必须与 x 行数相同的一维标签数组")
+        if y.min() < 0 or y.max() >= self.num_classes:
+            raise ValueError(f"标签必须落在 [0, {self.num_classes - 1}]")
+        return X, y
+
+    @property
+    def completed_batches(self) -> int:
+        return len(self.losses)
+
+    @property
+    def next_index(self) -> int:
+        """下一个待计算批次的序号（0 起）。"""
+        return self._next_index
+
+    @property
+    def total_batches(self) -> int:
+        return len(self._raw_batches)
+
+    @property
+    def peak_bytes(self) -> int:
+        return self.tracker.peak_bytes
+
+    def has_next(self) -> bool:
+        return self._next_index < len(self._raw_batches)
+
+    def snapshot_weights(self) -> list[dict]:
+        """返回当前权重的可 JSON 序列化深拷贝（不暴露内部 ndarray）。"""
+        return [{"W": p["W"].tolist(), "b": p["b"].tolist()} for p in self.params]
+
+    def compute_next(self) -> int:
+        """计算下一批的损失与梯度但不更新权重，返回该批序号（0 起）。
+
+        本批的形状/标签校验在此刻进行：非法批次会抛出 ValueError，由后台
+        管理器捕获并保留此前已确认的完整结果。
+        """
+        if not self.has_next():
+            raise RuntimeError("所有批次均已处理完")
+        idx = self._next_index
+        X, y = self._validate_batch(self._raw_batches[idx])
+
+        # 掩码按层顺序一次性抽取，重算路径也复用同一份，绝不重新抽样
+        masks = []
+        for l in range(1, NUM_WEIGHT_LAYERS):
+            mask = _draw_mask(self.rng, (X.shape[0], self.layer_sizes[l]), self.keep_prob)
+            masks.append(self.tracker.allocate(f"m{l}", mask))
+
+        loss, grads = _full_batch(X, y, self.params, masks, self.tracker)
+        self._pending_loss = loss
+        self._pending_grads = grads
+        return idx
+
+    def apply(self) -> tuple[int, float]:
+        """提交当前批的 SGD 更新并确认该批结果，返回 (批序号, 损失)。"""
+        if self._pending_grads is None or self._pending_loss is None:
+            raise RuntimeError("没有待提交的批次结果，请先调用 compute_next")
+        idx = self._next_index
+        for layer, grad in zip(self.params, self._pending_grads):
+            layer["W"] -= self.learning_rate * grad["W"]
+            layer["b"] -= self.learning_rate * grad["b"]
+        self.losses.append(self._pending_loss)
+        self._pending_grads = None
+        self._pending_loss = None
+        self._next_index += 1
+        self.tracker.reset_batch()  # 批次末释放全部遗留激活/掩码
+        return idx, self.losses[-1]
+
+    def step(self) -> tuple[int, float]:
+        """完整推进一批（compute + apply），返回 (批序号, 损失)。"""
+        idx = self.compute_next()
+        _, loss = self.apply()
+        return idx, loss
+
+
 def train(
     batches: list[dict],
     seed: int,
@@ -84,24 +251,16 @@ def train(
 ) -> TrainResult:
     if mode not in ("full", "checkpoint"):
         raise ValueError("mode 必须是 'full' 或 'checkpoint'")
-    if len(hidden_sizes) != NUM_HIDDEN_LAYERS:
-        raise ValueError(f"hidden_sizes 长度必须为 {NUM_HIDDEN_LAYERS}")
     if not 0.0 < keep_prob <= 1.0:
         raise ValueError("keep_prob 必须位于 (0, 1]")
-    if not batches:
-        raise ValueError("batches 不能为空")
+    input_dim, num_classes, engine_batches = _validate_and_prepare(
+        batches, hidden_sizes, num_classes
+    )
 
     keep_set = set(keep_layers or [])
     invalid = [k for k in keep_set if not 1 <= k <= NUM_WEIGHT_LAYERS]
     if invalid:
         raise ValueError(f"keep_layers 层号必须在 1..{NUM_WEIGHT_LAYERS}，收到 {invalid}")
-
-    first_x = np.asarray(batches[0]["x"], dtype=np.float64)
-    if first_x.ndim != 2:
-        raise ValueError("每个批次的 x 必须是二维数组")
-    input_dim = first_x.shape[1]
-    if num_classes is None:
-        num_classes = int(max(int(np.asarray(b["y"]).max()) for b in batches)) + 1
 
     layer_sizes = [input_dim, *hidden_sizes, num_classes]
     rng = np.random.default_rng(seed)
@@ -110,15 +269,8 @@ def train(
     recompute_count = 0
     losses: list[float] = []
 
-    for batch in batches:
-        X = np.asarray(batch["x"], dtype=np.float64)
-        y = np.asarray(batch["y"], dtype=np.int64)
-        if X.ndim != 2 or X.shape[1] != input_dim:
-            raise ValueError("批次 x 维度不一致或不是二维数组")
-        if y.ndim != 1 or y.shape[0] != X.shape[0]:
-            raise ValueError("批次 y 必须与 x 行数相同的一维标签数组")
-        if y.min() < 0 or y.max() >= num_classes:
-            raise ValueError(f"标签必须落在 [0, {num_classes - 1}]")
+    for batch in engine_batches:
+        X, y = batch["x"], batch["y"]
 
         # 掩码按层顺序一次性抽取，重算时复用，绝不重新抽样
         masks = []
